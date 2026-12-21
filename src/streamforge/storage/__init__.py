@@ -1,0 +1,1 @@
+"""Structured storage components."""
