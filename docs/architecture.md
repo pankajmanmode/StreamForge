@@ -12,7 +12,7 @@ stack. It should be easy to run locally, test, understand, and extend.
 
 The MVP uses:
 
-- Python for event generation, validation, and processing.
+- Python for event generation, validation, ingestion, and batch processing.
 - Apache Kafka for event streaming.
 - PostgreSQL for raw and processed event storage.
 - Docker Compose for local infrastructure.
@@ -33,21 +33,38 @@ Synthetic Event Producer (Python)
      commerce.events
               |
               v
-      Python Consumer
+      Python Kafka Consumer
               |
               v
-   Validate and Transform
+     PostgreSQL: raw_events
+     - original JSON payload
+     - Kafka topic/partition/offset
+     - processing_status = pending
               |
               v
-         PostgreSQL
-        /           \
+    Python Batch Processor
+       Parse and Validate
+              |
+       +------+------+
+       |             |
        v             v
-  Raw Events    Processed Events
-       \             /
-        v           v
-       SQL Analytics and
-       Data Quality Checks
+    Invalid        Valid
+       |             |
+       v             v
+    rejected    Transform / Flatten
+                     |
+                     v
+           PostgreSQL: processed_events
+                     |
+                     v
+          SQL Analytics and
+          Data Quality Checks
 ```
+
+The Kafka consumer and batch processor are separate Python processes.
+The consumer is responsible for durable raw ingestion. The batch processor
+reads pending rows from PostgreSQL, validates and transforms them, and writes
+analytics-ready records.
 
 ## 4. Event contract
 
@@ -88,7 +105,7 @@ Event timestamps must:
 Example: `2026-12-25T10:10:00Z`
 
 The event timestamp represents when the business event occurred, not
-when the consumer processed it.
+when the consumer or batch processor processed it.
 
 ### 4.4 Schema versioning
 
@@ -110,7 +127,7 @@ Valid and invalid examples are maintained in:
 Each JSONL line represents one independent event record.
 
 The Python event model validates the envelope and required
-event-specific payload fields before ingestion.
+event-specific payload fields.
 
 ## 5. Processing responsibilities
 
@@ -126,35 +143,69 @@ event-specific payload fields before ingestion.
 - Receive and retain events for consumption.
 - Use a single-node local KRaft configuration for the MVP.
 
-### Consumer
+### Kafka consumer
 
-- Read events from Kafka.
-- Validate the envelope and event-specific payload.
-- Transform valid events into a normalized representation.
-- Persist the original event and processed representation in PostgreSQL.
-- Commit Kafka offsets only after the database transaction succeeds.
+- Read events from Kafka topic `commerce.events`.
+- Persist the original event JSON and Kafka metadata in `raw_events`.
+- Commit Kafka offsets only after the database insert succeeds.
+- Avoid duplicate raw records using the Kafka topic, partition, and offset
+  uniqueness constraint.
+
+### Batch processor
+
+- Fetch only raw events with `processing_status = 'pending'`.
+- Parse the stored JSON payload.
+- Validate the event using the shared `Event` contract.
+- Flatten event-specific payload fields into a normalized record.
+- Convert event timestamps to timezone-aware Python datetimes.
+- Convert order amounts to `Decimal`.
+- Insert valid records into `processed_events`.
+- Mark invalid records as `rejected` and continue processing the batch.
+- Mark successfully inserted records as `processed`.
+- Mark records that conflict with processed-table uniqueness constraints as
+  `duplicate`.
 
 ### PostgreSQL
 
 Maintain two logical data layers:
 
-- Raw events: retain the original event JSON for traceability.
-- Processed events: store normalized fields for SQL analytics.
+- **Raw events:** retain the original event JSON and Kafka metadata for
+  traceability.
+- **Processed events:** store normalized fields for SQL analytics.
 
-The `event_id` must be unique in the relevant storage layer to support
-idempotent processing.
+The `processed_events` table includes the source raw-event ID, linked to
+`raw_events(id)`, so a processed record can be traced to its original input.
+
+### 5.1 Processing status values
+
+The `raw_events.processing_status` column uses these values:
+
+| Status | Meaning |
+|---|---|
+| pending | Raw event has not yet been handled by the batch processor |
+| processed | A normalized record was inserted successfully |
+| rejected | JSON parsing or event validation failed |
+| duplicate | A processed-table uniqueness conflict prevented insertion |
+
+The batch processor selects only pending records. A subsequent run therefore
+does not fetch records already marked processed, rejected, or duplicate.
 
 ## 6. Delivery and failure handling
 
-The MVP uses at-least-once message delivery with an idempotent database sink.
+The Kafka ingestion stage uses at-least-once message delivery with an
+idempotent PostgreSQL raw-event sink. It does not claim exactly-once processing.
 
-It does not claim exactly-once processing.
+The consumer commits an offset only after the raw event database operation
+succeeds. Re-delivery of the same Kafka position does not create another raw
+record because `(kafka_topic, kafka_partition, kafka_offset)` is unique.
 
-The consumer should commit an offset only after successful database
-persistence. Reprocessing an event must not create duplicate records.
+The batch processor uses a database transaction for the processed-record
+insert and corresponding raw status update. If that database operation fails,
+the transaction is rolled back and the error is propagated.
 
-Invalid events should be rejected and logged. Automated tests should cover
-invalid events and database failure scenarios.
+Invalid JSON and invalid event contracts are marked rejected. The processor
+continues with the remaining records in the batch. Rejected records remain in
+the raw table for investigation.
 
 A dedicated dead-letter queue and advanced retry framework are deferred.
 
@@ -185,15 +236,17 @@ named volumes, and configuration.
 
 ## 9. Testing and verification
 
-The MVP should include:
+The MVP includes or should include:
 
 - Unit tests for event creation and validation.
+- Unit tests for producer and consumer behavior.
 - Unit tests for transformation logic.
-- Consumer and producer integration tests where practical.
-- Tests for duplicate event handling.
-- Tests for invalid event rejection.
-- End-to-end verification that a produced event reaches PostgreSQL.
-- SQL checks for record counts, required fields, and uniqueness.
+- Unit tests for PostgreSQL storage and transaction handling.
+- Unit tests for batch processing, invalid-event rejection, and duplicate
+  handling.
+- End-to-end verification that produced events reach raw and processed
+  PostgreSQL tables.
+- SQL checks for event counts, customer activity, revenue, and data quality.
 
 ## 10. Explicit MVP exclusions
 
@@ -220,12 +273,15 @@ pipeline is working.
 The MVP is complete when a developer can:
 
 1. Start Kafka and PostgreSQL using Docker Compose.
-2. Generate a valid synthetic event using Python.
-3. Publish the event to Kafka.
-4. Consume, validate, and transform the event using Python.
-5. Persist raw and processed records in PostgreSQL.
-6. Verify the results using SQL.
-7. Run automated tests successfully.
+2. Generate valid synthetic events using Python.
+3. Publish events to Kafka topic `commerce.events`.
+4. Consume Kafka messages and persist their original payloads in
+   `raw_events`.
+5. Run the Python batch processor to validate and transform pending raw events.
+6. Persist normalized records in `processed_events`.
+7. Verify event counts and business aggregates using SQL.
+8. Run the automated test suite successfully.
 
 The primary success criterion is a reproducible
-producer -> Kafka -> consumer -> PostgreSQL pipeline.
+producer -> Kafka -> consumer -> raw PostgreSQL -> batch processor ->
+processed PostgreSQL -> SQL analytics pipeline.

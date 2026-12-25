@@ -23,7 +23,7 @@ def create_raw_events_table(
 ) -> None:
     """Create the raw event landing table if it does not exist."""
 
-    query = """
+    create_query = """
         CREATE TABLE IF NOT EXISTS raw_events (
             id BIGSERIAL PRIMARY KEY,
             event_id TEXT,
@@ -38,10 +38,27 @@ def create_raw_events_table(
         );
     """
 
+    migration_query = """
+        ALTER TABLE raw_events
+        ADD COLUMN IF NOT EXISTS processing_status
+        TEXT NOT NULL DEFAULT 'pending'
+        CHECK (
+            processing_status IN (
+                'pending',
+                'processed',
+                'rejected',
+                'duplicate'
+            )
+        );
+    """
+
     try:
         with connection.cursor() as cursor:
-            cursor.execute(query)
+            cursor.execute(create_query)
+            cursor.execute(migration_query)
+
         connection.commit()
+
     except Exception:
         connection.rollback()
         raise
@@ -109,3 +126,152 @@ def insert_raw_event(
     except Exception:
         connection.rollback()
         raise
+
+
+def create_processed_events_table(
+    connection: psycopg.Connection,
+) -> None:
+    """Create the analytics-ready processed events table."""
+
+    query = """
+        CREATE TABLE IF NOT EXISTS processed_events (
+            event_id UUID PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            event_timestamp TIMESTAMPTZ NOT NULL,
+            schema_version TEXT NOT NULL,
+            customer_id TEXT,
+            email TEXT,
+            product_id TEXT,
+            order_id TEXT,
+            amount NUMERIC(18, 2),
+            currency CHAR(3),
+            source_raw_event_id BIGINT NOT NULL UNIQUE
+                REFERENCES raw_events(id),
+            processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+    """
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(query)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def insert_processed_event(
+    connection: psycopg.Connection,
+    event: dict,
+) -> bool:
+    """Insert a processed event and update its raw event status atomically."""
+
+    query = """
+        INSERT INTO processed_events (
+            event_id,
+            event_type,
+            event_timestamp,
+            schema_version,
+            customer_id,
+            email,
+            product_id,
+            order_id,
+            amount,
+            currency,
+            source_raw_event_id
+        )
+        VALUES (
+            %s, %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s
+        )
+        ON CONFLICT DO NOTHING
+        RETURNING event_id;
+    """
+
+    parameters = (
+        event["event_id"],
+        event["event_type"],
+        event["event_timestamp"],
+        event["schema_version"],
+        event["customer_id"],
+        event["email"],
+        event["product_id"],
+        event["order_id"],
+        event["amount"],
+        event["currency"],
+        event["source_raw_event_id"],
+    )
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(query, parameters)
+            inserted = cursor.fetchone() is not None
+
+            status = "processed" if inserted else "duplicate"
+
+            cursor.execute(
+                """
+                UPDATE raw_events
+                SET processing_status = %s
+                WHERE id = %s;
+                """,
+                (status, event["source_raw_event_id"]),
+            )
+
+            if cursor.rowcount != 1:
+                raise RuntimeError("Could not update raw event processing status")
+
+        connection.commit()
+        return inserted
+
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def mark_raw_event_rejected(
+    connection: psycopg.Connection,
+    raw_event_id: int,
+) -> None:
+    """Mark an invalid raw event as rejected."""
+
+    query = """
+        UPDATE raw_events
+        SET processing_status = 'rejected'
+        WHERE id = %s;
+    """
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(query, (raw_event_id,))
+
+            if cursor.rowcount != 1:
+                raise RuntimeError(f"Could not reject raw event {raw_event_id}")
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def fetch_unprocessed_raw_events(
+    connection: psycopg.Connection,
+    batch_size: int,
+) -> list[tuple[int, str]]:
+    """Fetch raw events awaiting processing."""
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero")
+
+    query = """
+        SELECT id, raw_payload
+        FROM raw_events
+        WHERE processing_status = 'pending'
+        ORDER BY id
+        LIMIT %s;
+    """
+
+    with connection.cursor() as cursor:
+        cursor.execute(query, (batch_size,))
+        return cursor.fetchall()
