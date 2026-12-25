@@ -51,18 +51,66 @@ Synthetic Event Producer (Python)
 
 ## 4. Event contract
 
-Events use a JSON envelope with the following fields:
+StreamForge events use a versioned JSON envelope.
 
-| Field | Description |
+### 4.1 Standard event envelope
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| event_id | String (UUID) | Yes | Globally unique event identifier |
+| event_type | String | Yes | Supported business event type |
+| event_timestamp | String | Yes | ISO 8601 UTC timestamp ending in Z |
+| schema_version | String | Yes | Event contract version, initially 1.0 |
+| payload | JSON object | Yes | Event-specific business data |
+
+### 4.2 Supported event types
+
+| Event type | Required payload fields |
 |---|---|
-| event_id | Unique identifier for the event |
-| event_type | Type of business event |
-| event_timestamp | Event timestamp in ISO 8601 UTC format |
-| schema_version | Version of the event contract |
-| payload | Event-specific JSON object |
+| customer_registered | customer_id, email |
+| product_viewed | customer_id, product_id |
+| order_created | order_id, customer_id, amount, currency |
 
-Initial event examples can represent e-commerce activities such as
-customer registration, product views, and purchases.
+Additional payload fields may be included for future extensions, but
+the required fields must always be present.
+
+For order_created:
+- amount must be a positive number.
+- currency must be a three-letter uppercase code, such as INR.
+
+### 4.3 Timestamp convention
+
+Event timestamps must:
+- Follow ISO 8601 format.
+- Represent UTC.
+- End with the Z suffix.
+
+Example: `2026-12-25T10:10:00Z`
+
+The event timestamp represents when the business event occurred, not
+when the consumer processed it.
+
+### 4.4 Schema versioning
+
+The initial contract version is `1.0`.
+
+The schema_version field is included in every event so that future
+contract changes can be identified and handled explicitly.
+
+Breaking changes should introduce a new contract version rather than
+silently changing the meaning of existing fields.
+
+### 4.5 Sample records
+
+Valid and invalid examples are maintained in:
+
+- `examples/events/valid_events.jsonl`
+- `examples/events/invalid_events.jsonl`
+
+Each JSONL line represents one independent event record.
+
+The Python event model validates the envelope and required
+event-specific payload fields before ingestion.
 
 ## 5. Processing responsibilities
 
