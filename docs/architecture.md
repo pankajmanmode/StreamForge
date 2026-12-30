@@ -23,42 +23,62 @@ The MVP uses:
 ## 3. MVP data flow
 
 ```text
-Synthetic Event Producer (Python)
+                 Pipeline Orchestrator (Python CLI)
+                              |
+                              v
+                     1. PUBLISH EVENTS
+                              |
+                      Synthetic Producer
+                              |
+                       Event Validation
+                         /         \
+                      Valid       Invalid
+                        |            |
+                        v            v
+                 Kafka Topic     Input Rejected
+              commerce.events
+                        |
+                        v
+                     2. CONSUME
+                        |
+                   Python Consumer
+                        |
+                        v
+               PostgreSQL: raw_events
+                        |
+                        v
+                    3. TRANSFORM
+                        |
+               Python Batch Processor
+                        |
+                 Parse / Validate
+                    /       \
+                 Valid     Invalid
+                   |          |
+                   v          v
+              Transform   Mark Rejected
+                   |
+                   v
+            Check Uniqueness
+                /       \
+             New       Duplicate
+              |            |
+              v            v
+          Processed     Duplicate
               |
               v
-       Event Validation
+    PostgreSQL: processed_events
               |
               v
-       Kafka Topic
-     commerce.events
+             4. DATA QUALITY
+              |
+       Seven Quality Checks
               |
               v
-      Python Kafka Consumer
+       Quality Check Results
               |
               v
-     PostgreSQL: raw_events
-     - original JSON payload
-     - Kafka topic/partition/offset
-     - processing_status = pending
-              |
-              v
-    Python Batch Processor
-       Parse and Validate
-              |
-       +------+------+
-       |             |
-       v             v
-    Invalid        Valid
-       |             |
-       v             v
-    rejected    Transform / Flatten
-                     |
-                     v
-           PostgreSQL: processed_events
-                     |
-                     v
-          SQL Analytics and
-          Data Quality Checks
+        SQL Analytics (manual)
 ```
 
 The Kafka consumer and batch processor are separate Python processes.
@@ -129,7 +149,29 @@ Each JSONL line represents one independent event record.
 The Python event model validates the envelope and required
 event-specific payload fields.
 
-## 5. Processing responsibilities
+## 5. Processing Responsibilities
+
+### Pipeline Orchestrator
+
+- Continue processing valid input records even when some input records are rejected.
+- Return a non-zero exit code when input records were rejected, even if the remaining pipeline stages complete successfully.
+- Raise a pipeline error when batch processing rejects stored raw events or a data-quality check fails.
+
+The orchestration CLI is the entry point for executing the complete StreamForge pipeline.
+
+It coordinates four sequential stages:
+
+1. **Publish:** Validate input events and publish valid records to Kafka.
+2. **Consume:** Consume the published messages and persist them in PostgreSQL.
+3. **Transform:** Process pending raw events in batches and store normalized records.
+4. **Validate:** Execute data-quality checks against processed records.
+
+The orchestrator also:
+
+- Accepts configurable input file, Kafka bootstrap servers, topic, and batch size.
+- Verifies that the expected number of published messages is consumed.
+- Continues batch processing until no pending records remain.
+- Reports pipeline execution results and raises errors when a stage fails.
 
 ### Producer
 
@@ -137,21 +179,21 @@ event-specific payload fields.
 - Create the standard JSON event envelope.
 - Validate required envelope fields.
 - Publish valid events to Kafka topic `commerce.events`.
+- Reject invalid input records before publication.
 
 ### Kafka
 
 - Receive and retain events for consumption.
 - Use a single-node local KRaft configuration for the MVP.
 
-### Kafka consumer
+### Kafka Consumer
 
 - Read events from Kafka topic `commerce.events`.
 - Persist the original event JSON and Kafka metadata in `raw_events`.
 - Commit Kafka offsets only after the database insert succeeds.
-- Avoid duplicate raw records using the Kafka topic, partition, and offset
-  uniqueness constraint.
+- Avoid duplicate raw records using the Kafka topic, partition, and offset uniqueness constraint.
 
-### Batch processor
+### Batch Processor
 
 - Fetch only raw events with `processing_status = 'pending'`.
 - Parse the stored JSON payload.
@@ -162,21 +204,38 @@ event-specific payload fields.
 - Insert valid records into `processed_events`.
 - Mark invalid records as `rejected` and continue processing the batch.
 - Mark successfully inserted records as `processed`.
-- Mark records that conflict with processed-table uniqueness constraints as
-  `duplicate`.
+- Mark records that conflict with processed-table uniqueness constraints as `duplicate`.
+
+### Data Quality Checks
+
+The quality module validates the structure and contents of `processed_events`.
+
+It performs seven checks:
+
+| Check | Validation |
+|---|---|
+| missing_required_columns | Expected database columns exist |
+| null_required_fields | Mandatory event fields are not NULL |
+| missing_event_fields | Required fields for each event type are populated |
+| invalid_event_definitions | Event types are supported and schema version is `1.0` |
+| invalid_order_values | Order amounts are positive and currency codes contain three uppercase letters |
+| duplicate_event_ids | No duplicate event IDs exist |
+| duplicate_source_references | No duplicate source raw-event references exist |
+
+Each check returns a violation count. A zero count indicates that the check passed.
+
+The quality assertion raises `QualityCheckError` when one or more checks report violations.
 
 ### PostgreSQL
 
 Maintain two logical data layers:
 
-- **Raw events:** retain the original event JSON and Kafka metadata for
-  traceability.
+- **Raw events:** retain the original event JSON and Kafka metadata for traceability.
 - **Processed events:** store normalized fields for SQL analytics.
 
-The `processed_events` table includes the source raw-event ID, linked to
-`raw_events(id)`, so a processed record can be traced to its original input.
+The `processed_events` table includes the source raw-event ID, linked to `raw_events(id)`, so a processed record can be traced to its original input.
 
-### 5.1 Processing status values
+### 5.1 Processing Status Values
 
 The `raw_events.processing_status` column uses these values:
 
@@ -187,8 +246,7 @@ The `raw_events.processing_status` column uses these values:
 | rejected | JSON parsing or event validation failed |
 | duplicate | A processed-table uniqueness conflict prevented insertion |
 
-The batch processor selects only pending records. A subsequent run therefore
-does not fetch records already marked processed, rejected, or duplicate.
+The batch processor selects only pending records. A subsequent run therefore does not fetch records already marked processed, rejected, or duplicate.
 
 ## 6. Delivery and failure handling
 
