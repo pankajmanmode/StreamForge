@@ -81,7 +81,7 @@ The MVP uses:
         SQL Analytics (manual)
 ```
 
-The Kafka consumer and batch processor are separate Python processes.
+The Kafka consumer and batch processor are separate modules with distinct responsibilities. When the complete pipeline is executed through the orchestration CLI, these stages run sequentially within the same Python process. They can also be executed independently for development and troubleshooting.
 The consumer is responsible for durable raw ingestion. The batch processor
 reads pending rows from PostgreSQL, validates and transforms them, and writes
 analytics-ready records.
