@@ -281,3 +281,97 @@ def test_insert_processed_event_rolls_back_on_failure():
 
     connection.rollback.assert_called_once()
     connection.commit.assert_not_called()
+
+
+def test_mark_raw_event_rejected_updates_status_and_commits():
+    from streamforge.storage.postgres import mark_raw_event_rejected
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.rowcount = 1
+
+    mark_raw_event_rejected(connection, raw_event_id=10)
+
+    cursor.execute.assert_called_once()
+    assert "processing_status = 'rejected'" in cursor.execute.call_args.args[0]
+    assert cursor.execute.call_args.args[1] == (10,)
+    connection.commit.assert_called_once()
+    connection.rollback.assert_not_called()
+
+
+def test_mark_raw_event_rejected_rolls_back_when_event_is_missing():
+    import pytest
+
+    from streamforge.storage.postgres import mark_raw_event_rejected
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.rowcount = 0
+
+    with pytest.raises(RuntimeError, match="Could not reject raw event 10"):
+        mark_raw_event_rejected(connection, raw_event_id=10)
+
+    connection.rollback.assert_called_once()
+    connection.commit.assert_not_called()
+
+
+def test_fetch_unprocessed_raw_events_returns_pending_events():
+    from streamforge.storage.postgres import fetch_unprocessed_raw_events
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    expected = [(1, '{"event_id":"event-1"}'), (2, '{"event_id":"event-2"}')]
+    cursor.fetchall.return_value = expected
+
+    result = fetch_unprocessed_raw_events(connection, batch_size=100)
+
+    assert result == expected
+    cursor.execute.assert_called_once()
+    assert cursor.execute.call_args.args[1] == (100,)
+
+
+def test_fetch_unprocessed_raw_events_rejects_invalid_batch_size():
+    import pytest
+
+    from streamforge.storage.postgres import fetch_unprocessed_raw_events
+
+    connection = MagicMock()
+
+    with pytest.raises(ValueError, match="batch_size must be greater than zero"):
+        fetch_unprocessed_raw_events(connection, batch_size=0)
+
+    connection.cursor.assert_not_called()
+
+
+def test_insert_processed_event_rolls_back_when_raw_status_update_fails():
+    import pytest
+
+    from streamforge.storage.postgres import insert_processed_event
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("550e8400-e29b-41d4-a716-446655440001",)
+    cursor.rowcount = 0
+
+    event = {
+        "event_id": "550e8400-e29b-41d4-a716-446655440001",
+        "event_type": "customer_registered",
+        "event_timestamp": "2026-12-25T10:00:00Z",
+        "schema_version": "1.0",
+        "customer_id": "CUST-101",
+        "email": "customer101@example.com",
+        "product_id": None,
+        "order_id": None,
+        "amount": None,
+        "currency": None,
+        "source_raw_event_id": 10,
+    }
+
+    with pytest.raises(
+        RuntimeError,
+        match="Could not update raw event processing status",
+    ):
+        insert_processed_event(connection, event)
+
+    connection.rollback.assert_called_once()
+    connection.commit.assert_not_called()

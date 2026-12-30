@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from kafka import TopicPartition
 
-from streamforge.ingestion.consumer import consume_messages
+from streamforge.ingestion.consumer import consume_messages, main
 
 
 def make_record(offset=5):
@@ -105,3 +105,62 @@ def test_consumer_processes_duplicate_message_and_commits_offset():
     assert processed == 1
     assert len(consumer.commit_calls) == 1
     assert consumer.commit_calls[0][topic_partition].offset == 9
+
+
+def test_consumer_does_not_commit_invalid_utf8_message():
+    record = make_record(offset=10)
+    record.value = b"\xff\xfe"
+
+    topic_partition = TopicPartition("commerce.events", 0)
+    consumer = FakeConsumer({topic_partition: [record]})
+    connection = MagicMock()
+
+    with pytest.raises(UnicodeDecodeError):
+        consume_messages(
+            consumer=consumer,
+            connection=connection,
+            max_messages=1,
+        )
+
+    assert consumer.commit_calls == []
+
+
+def test_consumer_returns_zero_when_no_messages_are_available():
+    consumer = FakeConsumer({})
+    connection = MagicMock()
+
+    processed = consume_messages(
+        consumer=consumer,
+        connection=connection,
+        max_messages=1,
+    )
+
+    assert processed == 0
+    assert consumer.commit_calls == []
+
+
+def test_consumer_main_closes_resources_when_processing_fails():
+    connection = MagicMock()
+    consumer = MagicMock()
+
+    with (
+        patch(
+            "streamforge.ingestion.consumer.get_connection",
+            return_value=connection,
+        ),
+        patch("streamforge.ingestion.consumer.create_raw_events_table"),
+        patch(
+            "streamforge.ingestion.consumer.KafkaConsumer",
+            return_value=consumer,
+        ),
+        patch(
+            "streamforge.ingestion.consumer.consume_messages",
+            side_effect=RuntimeError("Processing failed"),
+        ),
+        patch("sys.argv", ["consumer", "--max-messages", "1"]),
+    ):
+        with pytest.raises(RuntimeError, match="Processing failed"):
+            main()
+
+    consumer.close.assert_called_once()
+    connection.close.assert_called_once()

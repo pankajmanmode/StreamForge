@@ -2,8 +2,11 @@
 
 import json
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from streamforge.ingestion.producer import publish_file
+import pytest
+
+from streamforge.ingestion.producer import main, publish_file
 
 
 class FakeFuture:
@@ -95,3 +98,46 @@ def test_publish_file_handles_blank_lines_and_invalid_json(tmp_path):
     assert len(producer.messages) == 1
     assert producer.messages[0]["key"] == (valid_event["event_id"].encode("utf-8"))
     assert producer.flushed is True
+
+
+def test_publish_file_propagates_kafka_send_failure(tmp_path):
+    input_path = Path("examples/events/valid_events.jsonl")
+
+    producer = MagicMock()
+    producer.send.return_value.get.side_effect = TimeoutError(
+        "Kafka acknowledgement timed out"
+    )
+
+    with pytest.raises(
+        TimeoutError,
+        match="Kafka acknowledgement timed out",
+    ):
+        publish_file(
+            input_path=input_path,
+            producer=producer,
+        )
+
+    producer.flush.assert_not_called()
+
+
+def test_main_closes_producer_when_publish_fails():
+    producer = MagicMock()
+
+    with (
+        patch(
+            "streamforge.ingestion.producer.KafkaProducer",
+            return_value=producer,
+        ),
+        patch(
+            "streamforge.ingestion.producer.publish_file",
+            side_effect=RuntimeError("Publishing failed"),
+        ),
+        patch(
+            "sys.argv",
+            ["producer", "--input", "sample.jsonl"],
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="Publishing failed"):
+            main()
+
+    producer.close.assert_called_once()
