@@ -208,3 +208,58 @@ def run_pipeline(
         raise PipelineError(f"Pipeline completed with {rejected} rejected input events")
 
     return summary
+
+
+def main() -> None:
+    """Run the complete StreamForge pipeline from the command line."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Run the complete StreamForge event pipeline."
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=Path("examples/events/valid_events.jsonl"),
+        help="Path to the input JSONL file.",
+    )
+    parser.add_argument(
+        "--bootstrap-servers",
+        default="localhost:29092",
+        help="Kafka bootstrap servers.",
+    )
+    parser.add_argument(
+        "--topic",
+        default="commerce.events",
+        help="Kafka topic.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=100,
+        help="Number of events to process per batch.",
+    )
+
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    try:
+        summary = run_pipeline(
+            input_path=args.input,
+            bootstrap_servers=args.bootstrap_servers,
+            topic=args.topic,
+            batch_size=args.batch_size,
+        )
+        logger.info("Pipeline execution successful: %s", summary)
+
+    except (PipelineError, OSError, ValueError) as exc:
+        logger.error("Pipeline execution failed: %s", exc)
+        raise SystemExit(1) from exc
+
+
+if __name__ == "__main__":
+    main()

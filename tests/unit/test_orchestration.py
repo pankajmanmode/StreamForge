@@ -7,6 +7,7 @@ import pytest
 
 from streamforge.orchestration.pipeline import (
     consume_events,
+    main,
     process_events,
     publish_events,
     run_pipeline,
@@ -262,3 +263,63 @@ def test_run_pipeline_success(
     )
     assert mock_process.call_count == 2
     mock_validate.assert_called_once()
+
+
+@patch("streamforge.orchestration.pipeline.run_pipeline")
+def test_main_success(mock_run_pipeline, monkeypatch):
+    """Verify CLI arguments are passed to the pipeline."""
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "streamforge-pipeline",
+            "--input",
+            "examples/events/valid_events.jsonl",
+            "--bootstrap-servers",
+            "localhost:29092",
+            "--topic",
+            "commerce.events",
+            "--batch-size",
+            "50",
+        ],
+    )
+
+    mock_run_pipeline.return_value = {"published": 3}
+
+    main()
+
+    mock_run_pipeline.assert_called_once_with(
+        input_path=Path("examples/events/valid_events.jsonl"),
+        bootstrap_servers="localhost:29092",
+        topic="commerce.events",
+        batch_size=50,
+    )
+
+
+@patch("streamforge.orchestration.pipeline.run_pipeline")
+def test_main_pipeline_failure(mock_run_pipeline, monkeypatch):
+    """Verify CLI exits with code 1 when pipeline execution fails."""
+    from streamforge.orchestration.pipeline import PipelineError
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["streamforge-pipeline"],
+    )
+    mock_run_pipeline.side_effect = PipelineError("Pipeline failed")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 1
+
+
+def test_main_invalid_batch_size(monkeypatch):
+    """Verify CLI handles an invalid batch size."""
+    monkeypatch.setattr(
+        "sys.argv",
+        ["streamforge-pipeline", "--batch-size", "0"],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 1
